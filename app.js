@@ -10,7 +10,9 @@ const LS = {
   autoAct: 'tec.autoActualizar',
   ultimaRev: 'tec.ultimaRevision',
   tema: 'tec.tema',
-  periodo: 'tec.periodoSel'
+  periodo: 'tec.periodoSel',
+  editados: 'tec.periodosEditados',   // ids de periodos que la persona modificó a mano en este dispositivo
+  versionBase: 'tec.versionBase'      // versión de data/calendario-tec.json aplicada por última vez
 };
 
 const DIA_MS = 86400000;
@@ -98,12 +100,75 @@ async function cargarDatos() {
   }
   const r = await fetch(DATOS_EMBEBIDOS_URL, { cache: 'no-cache' });
   if (!r.ok) throw new Error('No se pudo leer ' + DATOS_EMBEBIDOS_URL);
-  return await r.json();
+  const obj = await r.json();
+  localStorage.setItem(LS.versionBase, String(obj.version || ''));
+  return obj;
 }
 
 function guardarDatos(datos) {
   DATOS = datos;
   localStorage.setItem(LS.datos, JSON.stringify(datos));
+}
+
+/** Recuerda que la persona editó este periodo a mano, para que una actualización automática no lo pise. */
+function marcarEditado(id) {
+  let ids = [];
+  try { ids = JSON.parse(localStorage.getItem(LS.editados) || '[]'); } catch (e) { /* vacío */ }
+  if (!ids.includes(id)) ids.push(id);
+  localStorage.setItem(LS.editados, JSON.stringify(ids));
+}
+
+/**
+ * Actualización automática: al abrir la app (con conexión) se compara la versión de data/calendario-tec.json
+ * —el archivo que publica el repositorio— con la última aplicada. Si es más nueva:
+ *   · se agregan los periodos que faltan (p. ej. todo el año siguiente),
+ *   · se corrigen los periodos que la persona NO editó a mano,
+ *   · se reemplazan feriados y vacaciones.
+ * La primera vez (datos guardados antes de existir esta función) solo se agregan periodos nuevos.
+ * Devuelve la lista de periodos tocados, o null si no había nada que hacer.
+ */
+async function sincronizarConArchivo() {
+  try {
+    const r = await fetch(DATOS_EMBEBIDOS_URL, { cache: 'no-cache' });
+    if (!r.ok) return null;
+    const nube = validarPaquete(await r.json());
+    const vNube = String(nube.version || '');
+    const base = localStorage.getItem(LS.versionBase) || '';
+    if (!vNube || (base && vNube <= base)) return null;
+
+    let editados = [];
+    try { editados = JSON.parse(localStorage.getItem(LS.editados) || '[]'); } catch (e) { /* vacío */ }
+    const primera = !base;
+    const tocados = [];
+    for (const p of nube.periodos) {
+      const i = DATOS.periodos.findIndex(x => x.id === p.id);
+      if (i < 0) { DATOS.periodos.push(p); tocados.push(p.nombre); }
+      else if (!primera && !editados.includes(p.id) && JSON.stringify(DATOS.periodos[i]) !== JSON.stringify(p)) {
+        DATOS.periodos[i] = p; tocados.push(p.nombre + ' (fechas corregidas)');
+      }
+    }
+    DATOS.feriados = nube.feriados;
+    if (nube.vacaciones) DATOS.vacaciones = nube.vacaciones;
+    DATOS.fuente = nube.fuente || DATOS.fuente;
+    DATOS.notas = nube.notas || DATOS.notas;
+    DATOS.actualizado = nube.actualizado || DATOS.actualizado;
+    DATOS.version = vNube + (editados.length ? '+editado' : '');
+    guardarDatos(DATOS);
+    localStorage.setItem(LS.versionBase, vNube);
+    return tocados;
+  } catch (e) {
+    return null;   // sin conexión u otro problema: se sigue con los datos guardados
+  }
+}
+
+function avisar(texto) {
+  const t = document.createElement('div');
+  t.className = 'toast';
+  t.setAttribute('role', 'status');
+  t.textContent = texto;
+  t.addEventListener('click', () => t.remove());
+  document.body.append(t);
+  setTimeout(() => t.remove(), 10000);
 }
 
 function periodosOrdenados() {
@@ -762,6 +827,8 @@ async function buscarActualizaciones(silencioso = false) {
     if (!ok) { decir('Actualización cancelada.'); return; }
 
     guardarDatos(remoto);
+    localStorage.removeItem(LS.editados);
+    localStorage.setItem(LS.versionBase, String(remoto.version || ''));
     if (!periodoPorId(SELECCION)) SELECCION = (periodoDeHoy(hoy()) || periodosOrdenados()[0]).id;
     pintarTodo();
     cargarFormulario(EDITANDO);
@@ -856,7 +923,8 @@ function conectarEventos() {
       }
       const idx = DATOS.periodos.findIndex(p => p.id === nuevo.id);
       if (idx >= 0) DATOS.periodos[idx] = nuevo; else DATOS.periodos.push(nuevo);
-      DATOS.version = (DATOS.version || 'local') + '+editado';
+      if (!String(DATOS.version || '').endsWith('+editado')) DATOS.version = (DATOS.version || 'local') + '+editado';
+      marcarEditado(nuevo.id);
       guardarDatos(DATOS);
       EDITANDO = nuevo.id;
       SELECCION = nuevo.id;
@@ -887,6 +955,8 @@ function conectarEventos() {
     try {
       const obj = validarPaquete(JSON.parse(await archivo.text()));
       guardarDatos(obj);
+      localStorage.removeItem(LS.editados);
+      localStorage.removeItem(LS.versionBase);   // la próxima apertura solo agregará periodos que falten
       SELECCION = (periodoDeHoy(hoy()) || periodosOrdenados()[0]).id;
       EDITANDO = SELECCION;
       pintarTodo();
@@ -902,6 +972,8 @@ function conectarEventos() {
   $('#btnRestaurar').addEventListener('click', async () => {
     if (!confirm('Se descartarán sus ediciones locales y se volverá al calendario que trae la app. ¿Continuar?')) return;
     localStorage.removeItem(LS.datos);
+    localStorage.removeItem(LS.editados);
+    localStorage.removeItem(LS.versionBase);
     location.reload();
   });
 }
@@ -935,6 +1007,16 @@ async function iniciar() {
   if ($('#autoActualizar').checked && $('#urlRemota').value) {
     buscarActualizaciones(true);
   }
+
+  // Actualización automática desde el archivo del repositorio (año nuevo, correcciones del TEC).
+  sincronizarConArchivo().then(tocados => {
+    if (!tocados) return;
+    pintarTodo();
+    cargarFormulario(EDITANDO);
+    avisar(tocados.length
+      ? 'Calendario actualizado: ' + tocados.join(', ') + '.'
+      : 'Calendario actualizado (feriados y vacaciones).');
+  });
 }
 
 /* Service worker + instalación */

@@ -1,6 +1,6 @@
 /* Service worker: cachea la app completa para uso sin conexión.
    Suba el número de CACHE cada vez que edite index.html, styles.css o app.js. */
-const CACHE = 'calendario-tec-v1';
+const CACHE = 'calendario-tec-v2';
 
 const RECURSOS = [
   '.',
