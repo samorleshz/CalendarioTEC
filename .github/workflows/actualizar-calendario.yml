@@ -1,0 +1,47 @@
+name: Actualizar calendario TEC
+
+# Revisa el sitio del TEC una vez por semana (lunes ~6:00 a. m. hora de Costa Rica).
+# También se puede lanzar a mano: pestaña Actions → «Actualizar calendario TEC» → Run workflow.
+on:
+  schedule:
+    - cron: '0 12 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Pruebas del lector
+        run: python scripts/tests/test_actualizador.py
+
+      - name: Leer calendario del TEC
+        id: act
+        run: python scripts/actualizar_calendario.py
+
+      - name: Abrir Pull Request con los cambios
+        if: steps.act.outputs.cambios == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rama="actualizacion-calendario-$(date +%Y%m%d)"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$rama"
+          git add data/calendario-tec.json
+          git commit -m "Actualizar calendario TEC ($(date +%Y-%m-%d))"
+          git push origin "$rama"
+          gh pr create \
+            --base "${{ github.event.repository.default_branch }}" \
+            --head "$rama" \
+            --title "Actualización del calendario TEC ($(date +%Y-%m-%d))" \
+            --body-file resumen-cambios.md
